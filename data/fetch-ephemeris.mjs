@@ -69,9 +69,8 @@ export const BODIES = {
   },
   mercury: {
     center: 199,
-    // BepiColombo is still arriving, in a loose capture the Sun shapes as much as Mercury does,
-    // so its path is drawn from the track alone: a longer window shows the approach and capture
-    objects: [{ id: -121, step: 300, back: 20, ahead: 30 }],
+    // BepiColombo swings low over Mercury at periapsis, so 180 s keeps Hermite error well under 50 m
+    objects: [{ id: -121, step: 180, back: 20, ahead: 30 }],
   },
   // nothing orbits Venus: Akatsuki's trajectory ends in August 2025, and Venus has no moons
   venus: { center: 299, objects: [] },
