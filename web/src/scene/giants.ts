@@ -48,7 +48,20 @@ function unitSphere(latSegs: number, lonSegs: number): THREE.BufferGeometry {
   return g;
 }
 
-// ------------------------------------------------------------------ ring profiles
+let sharedMoonSphere: THREE.BufferGeometry | null = null;
+const moonSphere = () => (sharedMoonSphere ??= unitSphere(64, 128));
+
+let sharedGiantSphere: THREE.BufferGeometry | null = null;
+const giantSphere = () => (sharedGiantSphere ??= unitSphere(96, 192));
+
+let sharedEmptyRingTex: THREE.DataTexture | null = null;
+const emptyRingTex = () => {
+  if (!sharedEmptyRingTex) {
+    sharedEmptyRingTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1, THREE.RGBAFormat);
+    sharedEmptyRingTex.needsUpdate = true;
+  }
+  return sharedEmptyRingTex;
+};
 
 export interface RingBand {
   /** inner and outer radius, km */
@@ -211,7 +224,7 @@ export class GasGiant {
     this.ringSystem = RINGS[name];
     const ringMap = this.ringSystem ? ringTexture(this.ringSystem) : null;
     const f = look.polarKm / look.radiusKm;
-    const mesh = new THREE.Mesh(unitSphere(96, 192), this.globeMaterial(f, ringMap));
+    const mesh = new THREE.Mesh(giantSphere(), this.globeMaterial(f, ringMap));
     mesh.scale.set(look.radiusKm, look.radiusKm, look.polarKm);
     mesh.name = `${name}-globe`;
     this.group.add(mesh);
@@ -225,8 +238,17 @@ export class GasGiant {
     this.map.value = map;
   }
 
-  private globeMaterial(f: number, ringMap: THREE.Texture | null) {
-    const { radiusKm: a, minnaert: k } = this.look;
+  private globeMaterial(fVal: number, ringMap: THREE.Texture | null) {
+    // Keep per-planet parameters in uniforms so all four gas giants share one compiled shader pipeline.
+    const a = uniform(this.look.radiusKm);
+    const f = uniform(fVal);
+    const k = uniform(this.look.minnaert);
+    const gain = uniform(this.look.gain);
+    const inner = uniform(this.ringSystem?.inner ?? 0);
+    const outer = uniform(this.ringSystem?.outer ?? 1);
+    const hasRing = uniform(ringMap && this.ringSystem ? 1 : 0);
+    const limbCol = uniform(new THREE.Vector3(...(this.look.limb ?? [0, 0, 0])));
+
     const p = positionLocal; // unit sphere
     const P = vec3(p.x, p.y, p.z.mul(f)).mul(a); // on the spheroid, km
     const n = normalize(vec3(p.x, p.y, p.z.div(f)));
@@ -234,37 +256,38 @@ export class GasGiant {
     const mu0 = max(dot(n, this.sun), 0);
     const mu = max(dot(n, view), 0.04);
     const lit = smoothstep(-0.03, 0.06, dot(n, this.sun));
-    let shade = pow(mu0, float(k)).mul(pow(mu, float(k - 1))).mul(lit);
-    if (ringMap && this.ringSystem) {
-      // the rings' shadow: follow the sunbeam back from this point to the ring plane
-      const { inner, outer } = this.ringSystem;
-      const s = this.sun;
-      const t = P.z.negate().div(s.z.add(sign(s.z).mul(1e-6)));
-      const q = vec2(P.x, P.y).add(vec2(s.x, s.y).mul(t));
-      const u = length(q).sub(inner).div(outer - inner);
-      const inside = select(t.greaterThan(0).and(u.greaterThan(0)).and(u.lessThan(1)), float(1), float(0));
-      const block = texture(ringMap, vec2(clamp(u, 0, 1), 0.5)).a.mul(inside);
-      shade = shade.mul(float(1).sub(block.mul(0.92)));
-    }
+    let shade = pow(mu0, k).mul(pow(mu, k.sub(1))).mul(lit);
+    // the rings' shadow: follow the sunbeam back from this point to the ring plane
+    const s = this.sun;
+    const t = P.z.negate().div(s.z.add(sign(s.z).mul(1e-6)));
+    const q = vec2(P.x, P.y).add(vec2(s.x, s.y).mul(t));
+    const u = length(q).sub(inner).div(outer.sub(inner));
+    const inside = select(t.greaterThan(0).and(u.greaterThan(0)).and(u.lessThan(1)), hasRing, float(0));
+    const block = texture(ringMap ?? emptyRingTex(), vec2(clamp(u, 0, 1), 0.5)).a.mul(inside);
+    shade = shade.mul(float(1).sub(block.mul(0.92)));
+
     const mat = new THREE.MeshBasicNodeMaterial();
     mat.contextNode = highp(); // model-view in float64: the camera can be 10¹⁰ km from the origin
-    let color = this.map.rgb.mul(shade.mul(this.look.gain));
-    if (this.look.limb) {
-      // a thin bright haze at the lit limb, the upper atmosphere scattering sunlight
-      const rim = pow(float(1).sub(mu), float(3)).mul(mu0.pow(0.5)).mul(0.35);
-      color = color.add(vec3(...this.look.limb).mul(rim));
-    }
-    mat.colorNode = color;
+    // a thin bright haze at the lit limb, the upper atmosphere scattering sunlight (zero when unused)
+    const rim = pow(float(1).sub(mu), float(3)).mul(mu0.pow(0.5)).mul(0.35);
+    mat.colorNode = this.map.rgb.mul(shade.mul(gain)).add(limbCol.mul(rim));
     mat.mrtNode = mrt({ bloom: float(0.15) });
     return mat;
   }
 
-  private ringMesh(sys: RingSystem, map: THREE.Texture, f: number): THREE.Mesh {
+  private ringMesh(sys: RingSystem, map: THREE.Texture, fVal: number): THREE.Mesh {
     const g = new THREE.RingGeometry(sys.inner, sys.outer, 512, 4);
     const mat = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide });
     mat.contextNode = highp(); // model-view in float64: the camera can be 10¹⁰ km from the origin
+    // Uniform ring parameters let Jupiter, Saturn, Uranus and Neptune share one ring shader pipeline.
+    const inner = uniform(sys.inner);
+    const outer = uniform(sys.outer);
+    const gain = uniform(sys.gain);
+    const a = uniform(this.look.radiusKm);
+    const af = uniform(this.look.radiusKm * fVal);
+
     const p = positionLocal;
-    const u = clamp(length(vec2(p.x, p.y)).sub(sys.inner).div(sys.outer - sys.inner), 0, 1);
+    const u = clamp(length(vec2(p.x, p.y)).sub(inner).div(outer.sub(inner)), 0, 1);
     const prof = texture(map, vec2(u, 0.5));
     const albedo = prof.rgb.mul(prof.rgb); // stored as sqrt for 8-bit precision
     const alpha = prof.a;
@@ -278,14 +301,13 @@ export class GasGiant {
     const back = alpha.mul(float(1).sub(alpha)).mul(2.2).mul(pow(elev, float(0.2)));
     let bright = select(sameSide, front, back);
     // the planet's shadow: does the sunbeam to this point cross the spheroid?
-    const a = this.look.radiusKm;
     const Q = vec3(p.x.div(a), p.y.div(a), 0);
-    const S = vec3(s.x.div(a), s.y.div(a), s.z.div(a * f));
+    const S = vec3(s.x.div(a), s.y.div(a), s.z.div(af));
     const b = dot(Q, S), c = dot(Q, Q).sub(1), A = dot(S, S);
     const disc = b.mul(b).sub(A.mul(c));
     const hit = disc.greaterThan(0).and(b.negate().add(sqrt(max(disc, 0))).greaterThan(0)).and(b.lessThan(0));
     bright = bright.mul(select(hit, float(0.03), float(1)));
-    mat.colorNode = albedo.mul(bright).mul(sys.gain).mul(1.6);
+    mat.colorNode = albedo.mul(bright).mul(gain).mul(1.6);
     mat.opacityNode = max(alpha, 0.0).mul(0.97);
     mat.mrtNode = mrt({ bloom: float(0.1) });
     // premultiplied-looking: the opacity darkens what's behind, the color adds the ring's own light
@@ -329,7 +351,7 @@ export class MappedMoon {
   ) {
     this.radiusKm = Math.max(...look.radii);
     this.map = texture(placeholder);
-    const mesh = new THREE.Mesh(unitSphere(64, 128), this.material());
+    const mesh = new THREE.Mesh(moonSphere(), this.material());
     mesh.scale.set(...look.radii);
     this.object.add(mesh);
     this.object.name = name;
@@ -341,28 +363,35 @@ export class MappedMoon {
   }
 
   private material() {
-    const { minnaert: k, haze } = this.look;
+    // Uniform look parameters let all 17 mapped moons (including Titan) and Venus' clouds share one pipeline.
+    const { minnaert, haze } = this.look;
+    const k = uniform(minnaert);
+    const gain = uniform(this.look.gain);
+    const radii = uniform(new THREE.Vector3(...this.look.radii));
+    const hasHaze = uniform(haze ? 1 : 0);
+    const hazeColor = uniform(new THREE.Vector3(...(haze?.color ?? [1, 1, 1])));
+    const hazeSurface = uniform(haze?.surface ?? 0);
+
     const n = normalize(positionLocal);
-    const r = this.look.radii;
-    const view = normalize(this.cameraLocal.sub(positionLocal.mul(vec3(...r))));
+    const view = normalize(this.cameraLocal.sub(positionLocal.mul(radii)));
     const mu0 = max(dot(n, this.sun), 0);
     const mu = max(dot(n, view), 0.05);
     const lit = smoothstep(-0.02, 0.04, dot(n, this.sun));
-    const brdf = pow(mu0, float(k)).mul(pow(mu, float(k - 1))).mul(lit);
+    const brdf = pow(mu0, k).mul(pow(mu, k.sub(1))).mul(lit);
+    const plain = this.map.rgb.mul(brdf.mul(gain));
+
+    const surf = mix(vec3(1, 1, 1), this.map.rgb.mul(1.6), hazeSurface);
+    const base = hazeColor.mul(surf);
+    // Titan's haze is lit well past the terminator and glows at the limb
+    const wrap = smoothstep(-0.25, 0.6, dot(n, this.sun));
+    const limb = pow(float(1).sub(abs(normalView.z)), float(2.5)).mul(wrap).mul(0.6);
+    // the disc darkens a little toward the limb before the haze ring brightens it
+    const disc = mu.mul(0.3).add(0.7);
+    const hazed = base.mul(wrap.mul(disc).mul(gain)).add(vec3(0.5, 0.32, 0.14).mul(limb));
+
     const mat = new THREE.MeshBasicNodeMaterial();
     mat.contextNode = highp(); // model-view in float64: the camera can be 10¹⁰ km from the origin
-    if (haze) {
-      const surf = mix(vec3(1, 1, 1), this.map.rgb.mul(1.6), haze.surface);
-      const base = vec3(...haze.color).mul(surf);
-      // Titan's haze is lit well past the terminator and glows at the limb
-      const wrap = smoothstep(-0.25, 0.6, dot(n, this.sun));
-      const limb = pow(float(1).sub(abs(normalView.z)), float(2.5)).mul(wrap).mul(0.6);
-      // the disc darkens a little toward the limb before the haze ring brightens it
-      const disc = mu.mul(0.3).add(0.7);
-      mat.colorNode = base.mul(wrap.mul(disc).mul(this.look.gain)).add(vec3(0.5, 0.32, 0.14).mul(limb));
-    } else {
-      mat.colorNode = this.map.rgb.mul(brdf.mul(this.look.gain));
-    }
+    mat.colorNode = mix(plain, hazed, hasHaze);
     mat.mrtNode = mrt({ bloom: float(0.15) });
     return mat;
   }

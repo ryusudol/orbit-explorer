@@ -18,16 +18,18 @@ export const ALL_TILES: [number, number][] = Array.from({ length: GRID.cols * GR
 export class PatchUv {
   private readonly scale = uniform(new THREE.Vector2());
   private readonly offset = uniform(new THREE.Vector2());
+  private readonly globalOffset = uniform(new THREE.Vector2());
   /** texture coordinates for the current source */
   readonly node = uv().mul(this.scale).add(this.offset);
   /** coordinates over the whole map, for textures that always span it */
-  readonly global;
+  readonly global = uv().div(vec2(GRID.cols, GRID.rows)).add(this.globalOffset);
 
   constructor(
     readonly c: number,
     readonly r: number,
   ) {
-    this.global = uv().add(vec2(c, r)).div(vec2(GRID.cols, GRID.rows));
+    // Keep patch coordinates in a uniform (not a shader literal) so all 16 patches share one pipeline.
+    this.globalOffset.value.set(c / GRID.cols, r / GRID.rows);
     this.useFullMap();
   }
 
@@ -39,6 +41,54 @@ export class PatchUv {
   useTile() {
     this.scale.value.set(1, 1);
     this.offset.value.set(0, 0);
+  }
+}
+
+/**
+ * Loads an image texture and decodes its pixels off the main thread (`img.decode()`)
+ * before returning the Texture, avoiding synchronous JPEG decoding stalls on first GPU upload.
+ */
+export async function loadImageTexture(url: string, opts: { srgb?: boolean; anisotropy?: number } = {}): Promise<THREE.Texture> {
+  const img = new Image();
+  img.decoding = 'async';
+  img.crossOrigin = 'anonymous';
+  const loaded = new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => reject(new Error(`Failed to load image: ${url}`));
+  });
+  img.src = url;
+  await loaded;
+  if (typeof img.decode === 'function') await img.decode().catch(() => {});
+  const tex = new THREE.Texture(img);
+  tex.colorSpace = opts.srgb === false ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+  tex.anisotropy = opts.anisotropy ?? 8;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Serializes GPU-heavy commits (texture swaps, UHD tiles) to at most one per
+ * animation frame so multiple assets finishing simultaneously never burst uploads
+ * in a single frame.
+ */
+export class FramePacer {
+  private tail = Promise.resolve();
+
+  schedule(fn: () => void): Promise<void> {
+    const next = this.tail.then(
+      () =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => {
+            try {
+              fn();
+            } finally {
+              resolve();
+            }
+          });
+        }),
+    );
+    this.tail = next.catch(() => {});
+    return next;
   }
 }
 

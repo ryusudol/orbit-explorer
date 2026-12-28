@@ -124,7 +124,7 @@ export class Heliosphere {
   private paths = new SegmentLayer(8000, VOYAGER, 0.75);
   private rings = new SegmentLayer(RING_N * 6, new THREE.Color('#9fb4d8'), 0.22);
   private cloud: SpriteLayer;
-  private belt = new SpriteLayer(8000, 'glow', { renderOrder: 1, bloom: 0.3 });
+  private belt = new SpriteLayer(16_000, 'glow', { renderOrder: 1, bloom: 0.3 });
   private shells = new THREE.Group();
   private shellGain = uniform(0);
   /** heliocentric ICRF points, km: orbits (polyline per planet), rings, Voyager paths */
@@ -252,7 +252,8 @@ export class Heliosphere {
     this.tnoPos = new Float64Array(t.count * 3);
     this.tnoJd = NaN;
     const c = new THREE.Color();
-    for (let k = 0; k < t.count; k++) {
+    const count = Math.min(t.count, this.belt.capacity);
+    for (let k = 0; k < count; k++) {
       const a = t.el[8 * k], e = t.el[8 * k + 1];
       // classical belt pale, scattered and detached objects warmer
       c.set(a > 50 || e > 0.25 ? '#e6c3a3' : '#cfd9e6');
@@ -261,7 +262,7 @@ export class Heliosphere {
     }
     for (const n of t.named) {
       const k = n.index;
-      if (!DWARFS.includes(n.name)) continue;
+      if (k >= count || !DWARFS.includes(n.name)) continue;
       this.belt.setColor(k, new THREE.Color('#ffffff'), 4.2, 1.6);
       this.labels.push({ key: `tno${k}`, text: n.name === 'Leleakuhonua' ? 'Leleākūhonua' : n.name, at: [0, 0, 0], near: 10 * AU_KM, far: (n.name === 'Sedna' || n.name === 'Leleakuhonua' ? 20_000 : 600) * AU_KM, kind: 'body' });
     }
@@ -420,10 +421,16 @@ export class Heliosphere {
   }
 
   private drawPoints(layer: SpriteLayer, pts: ArrayLike<number>, n: number, unit: number, sun: THREE.Vector3, cam: THREE.Vector3, fade: number) {
+    const count = Math.min(n, layer.capacity);
     const o = layer.offsets.array as Float32Array;
-    for (let k = 0; k < n; k++) this.rel(pts[3 * k] * unit, pts[3 * k + 1] * unit, pts[3 * k + 2] * unit, sun, cam, o, 3 * k);
+    for (let k = 0; k < count; k++) this.rel(pts[3 * k] * unit, pts[3 * k + 1] * unit, pts[3 * k + 2] * unit, sun, cam, o, 3 * k);
     layer.gain.value = fade;
-    layer.commit(n, cam, false);
+    layer.commit(count, cam, false);
+  }
+
+  /** Representative meshes/layers for async pipeline pre-compilation. */
+  warmupTargets(): THREE.Object3D[] {
+    return [this.shells.children[0], this.orbits.object, this.belt.object, this.cloud.object].filter(Boolean);
   }
 
   /** Heliocentric ICRF -> scene, for labels (not pulled in). */

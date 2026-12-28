@@ -26,7 +26,8 @@ import { OrbitPath, SegmentLayer, orbitPhase } from './lines';
 import { Planet, SmallMoon, type PlanetLook } from './planet';
 import { psf } from './sky';
 import { SpriteLayer } from './sprites';
-import { ALL_TILES, loadInOrder } from './tiles';
+import { ALL_TILES, FramePacer, loadImageTexture, loadInOrder } from './tiles';
+import type { SmallMoonJob, SmallMoonResult } from '../workers/smallMoon.worker';
 
 const ORBIT_SAMPLES = 361;
 /** samples per orbit in the thin layer that draws every moon's orbit */
@@ -176,13 +177,15 @@ export class SolarSystem {
   /** planets as points of light when too small to see as discs */
   private points = new SpriteLayer(12, 'star', { renderOrder: -1, depthTest: true });
   private imagery: Partial<Record<string, Promise<void>>> = {};
-  private ktx2: KTX2Loader | null = null;
   private st = new Float64Array(6);
   private mapped = new Map<number, MappedMoon>();
   private lumpy = new Map<number, SmallMoon>();
+  private lumpyPending = new Map<number, Orbiter>();
+  private moonWorker: Worker | null = null;
   private moonGroup = new THREE.Group();
   private placeholder: THREE.Texture;
   private tnoLoad: Promise<void> | null = null;
+  private disposed = false;
   /** draw every orbiter's track, not just the selected one's */
   allOrbits = false;
   /** false hides every moon but the selected one (dots, bodies, orbits), leaving the spacecraft */
@@ -194,12 +197,15 @@ export class SolarSystem {
   }
 
   constructor(
-    private renderer: THREE.WebGPURenderer,
+    private ktx2: KTX2Loader,
+    private pacer: FramePacer,
     earthGroup: THREE.Object3D,
     private tier: 'uhd' | 'standard',
     private pixelRatio: number,
   ) {
+    // sRGB matches every real color map so warming up with the placeholder reuses the exact same pipeline.
     const gray = new THREE.DataTexture(new Uint8Array([40, 40, 40, 255]), 1, 1);
+    gray.colorSpace = THREE.SRGBColorSpace;
     gray.needsUpdate = true;
     this.placeholder = gray;
     const make = (id: BodyId): World => {
@@ -239,28 +245,24 @@ export class SolarSystem {
   loadPreview(id: BodyId) {
     const L = LOOKS[id];
     if (L.type !== 'rocky' && L.type !== 'giant') return Promise.resolve();
-    const tex = new THREE.TextureLoader().loadAsync(`/textures/${id}-color-2k.jpg`).then((t) => {
-      t.colorSpace = THREE.SRGBColorSpace;
-      t.anisotropy = 8;
-      const w = this.worlds[id];
-      w.planet?.setColor(t);
-      w.giant?.setColor(t);
-    });
+    const tex = loadImageTexture(`/textures/${id}-color-2k.jpg`).then((t) =>
+      this.pacer.schedule(() => {
+        if (this.disposed) return;
+        const w = this.worlds[id];
+        w.planet?.setColor(t);
+        w.giant?.setColor(t);
+      }),
+    );
     if (id === 'venus') return Promise.all([tex, this.loadMoonMap(this.venusClouds, 'venus-clouds-2k', `/textures/`)]).then(() => {});
     return tex;
   }
 
-  private loader(): KTX2Loader {
-    this.ktx2 ??= new KTX2Loader().setTranscoderPath('/basis/').detectSupport(this.renderer);
-    return this.ktx2;
-  }
-
   private loadMoonMap(m: MappedMoon, file: string, dir = '/textures/moons/') {
-    return new THREE.TextureLoader().loadAsync(`${dir}${file}.jpg`).then((t) => {
-      t.colorSpace = THREE.SRGBColorSpace;
-      t.anisotropy = 8;
-      m.setColor(t);
-    });
+    return loadImageTexture(`${dir}${file}.jpg`).then((t) =>
+      this.pacer.schedule(() => {
+        if (!this.disposed) m.setColor(t);
+      }),
+    );
   }
 
   /**
@@ -269,12 +271,16 @@ export class SolarSystem {
    * `toward` (a body-fixed direction) first; and the maps of its big moons.
    */
   loadImagery(id: BodyId, toward: () => THREE.Vector3): Promise<void> {
+    // Pre-build curated small moons off the main thread while traveling so they are ready on arrival.
+    for (const o of BODIES[id].orbiters) {
+      if (o.kind === 'moon' && !MAPPED[o.id]) this.requestLumpyMoon(o);
+    }
     const L = LOOKS[id];
     if (L.type !== 'rocky' && L.type !== 'giant') return Promise.resolve();
     return (this.imagery[id] ??= (async () => {
       const w = this.worlds[id];
       const ktx = (url: string, srgb: boolean) =>
-        this.loader()
+        this.ktx2
           .loadAsync(url)
           .then((t) => {
             t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
@@ -285,23 +291,46 @@ export class SolarSystem {
       const moons = BODIES[id].orbiters.filter((o) => MAPPED[o.id]).map((o) => this.loadMoonMap(this.mappedMoon(o), MAPPED[o.id].file).catch(() => {}));
       const relief = L.type === 'rocky' && L.relief;
       const [c, r] = await Promise.all([ktx(`/textures/${id}-color.ktx2`, true), relief ? ktx(`/textures/${id}-relief.ktx2`, false) : Promise.resolve(null)]).catch(async () => [
-        await new THREE.TextureLoader().loadAsync(`/textures/${id}-color.jpg`).then((t) => ((t.colorSpace = THREE.SRGBColorSpace), t)),
+        await loadImageTexture(`/textures/${id}-color.jpg`),
         null,
       ]);
-      w.planet?.setColor(c!);
-      w.giant?.setColor(c!);
-      if (r) w.planet?.setRelief(r);
+      await this.pacer.schedule(() => {
+        if (this.disposed) return;
+        w.planet?.setColor(c!);
+        w.giant?.setColor(c!);
+        if (r) w.planet?.setRelief(r);
+      });
       await Promise.all(moons);
-      if (this.tier !== 'uhd' || L.type !== 'rocky' || !L.uhd) return;
+      if (this.tier !== 'uhd' || L.type !== 'rocky' || !L.uhd || this.disposed) return;
       const planet = w.planet!;
       const d = toward();
       const order = [...ALL_TILES].sort((p, q) => Planet.tileCenter(q[0], q[1]).dot(d) - Planet.tileCenter(p[0], p[1]).dot(d));
       const failed = await loadInOrder(order, async (col, row) => {
         const [tc, tr] = await Promise.all([ktx(`/textures/${id}-color-uhd-${col}-${row}.ktx2`, true), ktx(`/textures/${id}-relief-uhd-${col}-${row}.ktx2`, false)]);
-        planet.setTile(col, row, tc, tr);
+        await this.pacer.schedule(() => {
+          if (!this.disposed) planet.setTile(col, row, tc, tr);
+        });
       });
       if (failed) console.warn(`${id}: ${failed} UHD tiles unavailable; those areas stay at 4k`);
     })().catch((err) => console.warn(`${id} imagery unavailable`, err)));
+  }
+
+  /** Representative objects (one per unified shader archetype) for async pipeline pre-compilation. */
+  warmupTargets(): THREE.Object3D[] {
+    const out: (THREE.Object3D | null | undefined)[] = [
+      this.moon.group.children[0],
+      this.mars.group.getObjectByName('mars-haze'),
+      this.worlds.jupiter.group.getObjectByName('jupiter-globe'),
+      this.worlds.jupiter.giant?.rings,
+      this.venusClouds.object,
+      this.points.object,
+      this.dots.object,
+      this.rings.object,
+      this.thin.object,
+      this.paths[0]?.object,
+      ...this.helio.warmupTargets(),
+    ];
+    return out.filter((o): o is THREE.Object3D => Boolean(o));
   }
 
   /** Horizons trajectories for a world's orbiters. */
@@ -598,27 +627,45 @@ export class SolarSystem {
     return m;
   }
 
-  /** The body of a small moon (made on first use: a few hundred craters take ~30 ms). */
-  private lumpyMoon(o: Orbiter): SmallMoon {
-    let m = this.lumpy.get(o.id);
-    if (!m) {
-      const cfg = LUMPY[o.id] ?? { seed: (o.id % 997) / 97 + 1 };
-      m = new SmallMoon(o.name, o.radii ?? [2, 2, 2], cfg.seed, cfg.crater, cfg.tint);
-      m.object.visible = false;
-      this.lumpy.set(o.id, m);
-      this.moonGroup.add(m.object);
-      // keep a handful: the curated ones and the last few selected
-      if (this.lumpy.size > 16) {
-        for (const [id, x] of this.lumpy) {
-          if (LUMPY[id] || id === o.id) continue;
-          this.moonGroup.remove(x.object);
-          x.object.geometry.dispose();
-          this.lumpy.delete(id);
-          break;
+  /** Queue procedural small-moon geometry build on a background worker. */
+  private requestLumpyMoon(o: Orbiter) {
+    if (this.lumpy.has(o.id) || this.lumpyPending.has(o.id) || this.disposed) return;
+    this.lumpyPending.set(o.id, o);
+    if (!this.moonWorker) {
+      this.moonWorker = new Worker(new URL('../workers/smallMoon.worker.ts', import.meta.url), { type: 'module', name: 'small-moon' });
+      this.moonWorker.onmessage = (e: MessageEvent<SmallMoonResult>) => {
+        const res = e.data;
+        const orb = this.lumpyPending.get(res.id);
+        this.lumpyPending.delete(res.id);
+        if (!orb || this.disposed || this.lumpy.has(res.id)) return;
+        const cfg = LUMPY[orb.id] ?? { seed: (orb.id % 997) / 97 + 1 };
+        const m = new SmallMoon(orb.name, orb.radii ?? [2, 2, 2], cfg.seed, cfg.crater, cfg.tint, res);
+        m.object.visible = false;
+        this.lumpy.set(orb.id, m);
+        this.moonGroup.add(m.object);
+        // keep a handful: the curated ones and the last few selected
+        if (this.lumpy.size > 16) {
+          for (const [id, x] of this.lumpy) {
+            if (LUMPY[id] || id === orb.id) continue;
+            this.moonGroup.remove(x.object);
+            x.object.geometry.dispose();
+            this.lumpy.delete(id);
+            break;
+          }
         }
-      }
+      };
     }
-    return m;
+    const cfg = LUMPY[o.id] ?? { seed: (o.id % 997) / 97 + 1 };
+    const job: SmallMoonJob = { id: o.id, radii: o.radii ?? [2, 2, 2], seed: cfg.seed, bigCrater: cfg.crater };
+    this.moonWorker.postMessage(job);
+  }
+
+  /** The body of a small moon (returns null while its procedural mesh builds off-thread). */
+  private lumpyMoon(o: Orbiter): SmallMoon | null {
+    const m = this.lumpy.get(o.id);
+    if (m) return m;
+    this.requestLumpyMoon(o);
+    return null;
   }
 
   /**
@@ -838,7 +885,9 @@ export class SolarSystem {
         if (r * pxPerKm(dist) < 0.6) continue;
         const mm = MAPPED[s.o.id] ? this.mappedMoon(s.o) : null;
         if (mm && !mm.loaded) continue; // the dot stands in until its map arrives
-        const obj = mm ? mm.object : this.lumpyMoon(s.o).object;
+        const sm = mm ? null : this.lumpyMoon(s.o);
+        if (!mm && !sm) continue; // the dot stands in while its mesh builds off-thread
+        const obj = mm ? mm.object : sm!.object;
         const sc = farScale(dist);
         obj.position.copy(cam).addScaledVector(p.sub(cam), sc);
         obj.scale.setScalar(sc);
@@ -854,7 +903,7 @@ export class SolarSystem {
           obj.updateMatrixWorld();
           mm.cameraLocal.value.copy(obj.worldToLocal(cam.clone()));
         } else {
-          this.lumpy.get(s.o.id)!.sun.value.copy(worldSun).applyQuaternion(inv);
+          sm!.sun.value.copy(worldSun).applyQuaternion(inv);
         }
       }
     }
@@ -891,6 +940,8 @@ export class SolarSystem {
   }
 
   dispose() {
-    this.ktx2?.dispose();
+    this.disposed = true;
+    this.moonWorker?.terminate();
+    this.moonWorker = null;
   }
 }

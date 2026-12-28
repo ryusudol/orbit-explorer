@@ -21,9 +21,10 @@ import { Earth } from './earth';
 import { OrbitPath, SegmentLayer, ThickPath, orbitPhase } from './lines';
 import { CoverageOverlay, visibilityCone } from './overlays';
 import { Sky, decodeStars } from './sky';
-import { Spacecraft, orbitFrame } from './spacecraft';
+import { SmallMoon } from './planet';
+import { Spacecraft, SpacecraftLights, orbitFrame, spacecraftWarmupGroup } from './spacecraft';
 import { SpriteLayer } from './sprites';
-import { ALL_TILES, loadInOrder } from './tiles';
+import { ALL_TILES, FramePacer, loadImageTexture, loadInOrder } from './tiles';
 import { BODIES, BODY_ORDER, hasSites, type BodyId } from '../sim/bodies';
 import { span, stateAt } from '../sim/ephemeris';
 import { lightTimeS, relayPlan } from '../sim/relay';
@@ -113,6 +114,13 @@ export const getController = () => current;
 export class SceneController {
   private renderer!: THREE.WebGPURenderer;
   private pipeline!: THREE.RenderPipeline;
+  private scenePass!: ReturnType<typeof pass>;
+  private ktx2!: KTX2Loader;
+  private pacer = new FramePacer();
+  private compileQueue = Promise.resolve();
+  private compiling = false;
+  private warmedUp = false;
+  private warmupRig: THREE.Group | null = null;
   private scene = new THREE.Scene();
   private camera: THREE.PerspectiveCamera;
   private controls!: OrbitControls;
@@ -135,13 +143,14 @@ export class SceneController {
   private coverage!: CoverageOverlay;
   private cones = new THREE.Group();
   private sky = new Sky();
-  private craft = new Spacecraft();
+  private craftLights = new SpacecraftLights();
+  private craft!: Spacecraft;
   /** the Moon, Mars and their orbiters, and where every world sits in the scene */
   private sys!: SolarSystem;
   /** everything drawn relative to the Earth's center: satellites, links, route, orbits, the model */
   private earthLayers = new THREE.Group();
   /** model of a followed spacecraft around another world */
-  private orbCraft = new Spacecraft();
+  private orbCraft!: Spacecraft;
   /** the world the scene is centered on; while traveling, the one we left until we arrive */
   private focus: BodyId = 'earth';
   /** geocentric position of the scene's origin, km */
@@ -243,21 +252,19 @@ export class SceneController {
     const backend = (this.renderer.backend as { isWebGPUBackend?: boolean }).isWebGPUBackend ? 'WebGPU' : 'WebGL 2';
 
     store.set({ loadingStep: 'Loading Earth imagery' });
-    const loader = new THREE.TextureLoader();
-    const load = (url: string) =>
-      loader.loadAsync(url).then((t) => {
-        t.colorSpace = THREE.SRGBColorSpace;
-        t.anisotropy = 8;
-        return t;
-      });
+    const load = (url: string) => loadImageTexture(url);
     const [day, night] = await Promise.all([load('/textures/earth-day-2k.jpg'), load('/textures/earth-night-2k.jpg')]);
     this.earth = new Earth(day, night);
-    this.scene.add(this.earth.group);
-    this.loadImagery(load);
+    this.scene.add(this.earth.group, this.craftLights.group);
 
     this.coverage = new CoverageOverlay(COVERAGE_GRID.nlat, COVERAGE_GRID.nlon);
     this.earth.group.add(this.coverage.mesh);
     this.earth.group.add(this.cones);
+
+    this.ktx2 = new KTX2Loader().setTranscoderPath('/basis/').detectSupport(this.renderer);
+    const prepareCraft = (root: THREE.Object3D) => this.compileObjectAsync(root);
+    this.craft = new Spacecraft(this.craftLights, prepareCraft);
+    this.orbCraft = new Spacecraft(this.craftLights, prepareCraft);
 
     this.sats = new SpriteLayer(this.n, 'glow', { renderOrder: 2 });
     this.markers = new SpriteLayer(16, 'ring', { renderOrder: 4, depthTest: true });
@@ -267,8 +274,9 @@ export class SceneController {
     this.orbits = [new OrbitPath(ORBIT_SAMPLES, 1.6), new OrbitPath(ORBIT_SAMPLES, 1.6)];
     this.earthLayers.name = 'earth-layers';
     this.earthLayers.add(this.links.object, ...this.orbits.map((o) => o.object), this.route.object, this.sats.object, this.packets.object, this.markers.object, this.craft.object);
-    this.sys = new SolarSystem(this.renderer, this.earth.group, textureTier(), this.renderer.getPixelRatio());
+    this.sys = new SolarSystem(this.ktx2, this.pacer, this.earth.group, textureTier(), this.renderer.getPixelRatio());
     this.scene.add(...this.sky.objects, this.earthLayers, ...this.sys.objects, this.orbCraft.object);
+    this.loadImagery(load);
 
     // post-processing: scene -> bloom -> tone map. Bloom is tuned for points of light;
     // spacecraft models write 0 to the mask (see spacecraft.ts) so a sunlit hull doesn't flood the view
@@ -276,6 +284,7 @@ export class SceneController {
     const scenePass = pass(this.scene, this.camera);
     scenePass.setMRT(mrt({ output, bloom: float(1) }));
     scenePass.getTexture('bloom').type = THREE.UnsignedByteType;
+    this.scenePass = scenePass;
     const color = scenePass.getTextureNode('output');
     const mask = scenePass.getTextureNode('bloom').r;
     this.pipeline.outputNode = color.add(bloom(color.mul(mask), 0.85, 0.35, 0.22));
@@ -309,6 +318,77 @@ export class SceneController {
   private onResize = () => {};
 
   /**
+   * Compile every render pipeline needed by `target` asynchronously in the background
+   * against `scenePass`'s exact renderTarget and MRT, without stalling `requestAnimationFrame`.
+   * Runs sequentially on `compileQueue` so concurrent calls never race on renderer state.
+   */
+  private compileObjectAsync(target: THREE.Object3D): Promise<void> {
+    const run = async () => {
+      if (this.disposed || !this.scenePass) return;
+      const saved: { o: THREE.Object3D; visible: boolean; culled: boolean }[] = [];
+      target.traverse((o) => {
+        saved.push({ o, visible: o.visible, culled: o.frustumCulled });
+        o.visible = true;
+        o.frustumCulled = false;
+      });
+      const prevTarget = this.renderer.getRenderTarget();
+      const prevMrt = this.renderer.getMRT();
+      this.renderer.setRenderTarget(this.scenePass.renderTarget);
+      this.renderer.setMRT(this.scenePass.getMRT());
+      this.compiling = true;
+      // renderer.compileAsync captures the render list synchronously before its first await,
+      // so object visibility/culling can be restored right away while renderTarget & MRT stay
+      // active for async shader building (and are safely saved/restored around frame renders).
+      let p: Promise<THREE.Object3D | void>;
+      try {
+        p = this.renderer.compileAsync(target, this.camera, this.scene);
+      } finally {
+        for (const s of saved) {
+          s.o.visible = s.visible;
+          s.o.frustumCulled = s.culled;
+        }
+      }
+      try {
+        await p;
+      } finally {
+        this.compiling = false;
+        this.renderer.setRenderTarget(prevTarget);
+        this.renderer.setMRT(prevMrt);
+      }
+    };
+    const next = this.compileQueue.then(run, run);
+    this.compileQueue = next;
+    return next;
+  }
+
+  /**
+   * Pre-compile all unified solar system & spacecraft shader pipelines asynchronously
+   * right after the first rendered frame so visiting any planet, moon or satellite
+   * for the first time never stalls the GPU driver synchronously.
+   */
+  private warmupPipelines() {
+    if (this.warmedUp || this.disposed) return;
+    this.warmedUp = true;
+    // Keep a tiny off-scene rig alive so SmallMoon & Spacecraft pipelines keep usedTimes >= 1 in cache.
+    const rig = new THREE.Group();
+    rig.name = 'pipeline-warmup-rig';
+    rig.add(SmallMoon.createWarmupMesh(), spacecraftWarmupGroup());
+    this.warmupRig = rig;
+
+    const targets: THREE.Object3D[] = [
+      ...this.sky.warmupTargets(),
+      this.orbits[0].object,
+      this.route.object,
+      this.coverage.mesh,
+      ...this.sys.warmupTargets(),
+      rig,
+    ];
+    for (const t of targets) {
+      this.compileObjectAsync(t).catch((err) => console.warn('Pipeline warm-up skipped', err));
+    }
+  }
+
+  /**
    * Imagery streams in after first paint, sharper each step: 2k JPEG, then 4k
    * KTX2 (transcoded in a worker, block-compressed on the GPU), then on UHD
    * displays a 16k grid of tiles, those facing the camera first. JPEG stands in
@@ -317,7 +397,7 @@ export class SceneController {
    */
   private loadImagery(load: (url: string) => Promise<THREE.Texture>) {
     const tier = textureTier();
-    const ktx2 = new KTX2Loader().setTranscoderPath('/basis/').detectSupport(this.renderer);
+    const ktx2 = this.ktx2;
     const loadKtx = (url: string) => ktx2.loadAsync(url).then((t) => ((t.colorSpace = THREE.SRGBColorSpace), (t.anisotropy = 8), t));
     /** tiles sorted by how squarely they face the camera now */
     const byView = (center: (c: number, r: number) => THREE.Vector3, toward: THREE.Vector3) =>
@@ -325,17 +405,17 @@ export class SceneController {
 
     const earth = Promise.all([loadKtx('/textures/earth-day.ktx2'), loadKtx('/textures/earth-night.ktx2')])
       .catch(() => Promise.all([load('/textures/earth-day.jpg'), load('/textures/earth-night.jpg')]))
-      .then(([d, n]) => !this.disposed && this.earth.setTextures(d, n));
+      .then(([d, n]) => this.pacer.schedule(() => !this.disposed && this.earth.setTextures(d, n)));
     const water = earth
       .then(() => loadKtx('/textures/earth-water.ktx2'))
       .then((t) => {
         t.colorSpace = THREE.NoColorSpace;
-        if (!this.disposed) this.earth.setWater(t);
+        return this.pacer.schedule(() => !this.disposed && this.earth.setWater(t));
       })
       .catch((err) => console.warn('Ocean mask unavailable', err));
     const sky = water
       .then(() => loadKtx('/textures/milkyway.ktx2').catch(() => load('/textures/milkyway.jpg')))
-      .then((t) => !this.disposed && this.sky.setMilkyWay(t))
+      .then((t) => this.pacer.schedule(() => !this.disposed && this.sky.setMilkyWay(t)))
       .catch((err) => console.warn('Milky Way map unavailable', err));
 
     // the Moon is in the Earth's sky; the planets are points of light until we go there
@@ -347,23 +427,22 @@ export class SceneController {
     const P = precession(this.clock.jd);
     this.sky.setFrame(matrix4(P));
 
-    const uhd = sky.then(async () => {
+    sky.then(async () => {
       if (tier !== 'uhd' || this.disposed) return;
       // the camera's direction from the Earth's center, in the Earth-fixed frame
       const g = gmst(this.clock.jd);
       const up = this.camera.position.clone().normalize();
       const earthFailed = await loadInOrder(byView(Earth.tileCenter, up.clone().applyAxisAngle(Z_AXIS, -g)), async (c, r) => {
         const [d, n] = await Promise.all([loadKtx(`/textures/earth-day-uhd-${c}-${r}.ktx2`), loadKtx(`/textures/earth-night-uhd-${c}-${r}.ktx2`)]);
-        if (!this.disposed) this.earth.setTile(c, r, d, n);
+        await this.pacer.schedule(() => !this.disposed && this.earth.setTile(c, r, d, n));
       });
       // the sky behind the globe is what the camera looks at: away from itself
       const skyFailed = await loadInOrder(byView(Sky.tileCenter, up.negate()), async (c, r) => {
         const t = await loadKtx(`/textures/milkyway-uhd-${c}-${r}.ktx2`);
-        if (!this.disposed) this.sky.setMilkyWayTile(c, r, t);
+        await this.pacer.schedule(() => !this.disposed && this.sky.setMilkyWayTile(c, r, t));
       });
       if (earthFailed + skyFailed) console.warn(`UHD imagery: ${earthFailed} Earth and ${skyFailed} sky tiles unavailable; those areas stay at 4k`);
     });
-    uhd.finally(() => ktx2.dispose());
 
     fetch('/data/stars.bin')
       .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`stars: HTTP ${r.status}`))))
@@ -696,7 +775,22 @@ export class SceneController {
     if (!this.analysisBusy && now - this.lastAnalysis > 250) this.requestAnalysis(jd, s.src, s.dst, layers.coverage || s.tab === 'coverage');
     if (now - this.lastStats > 200) this.publish(now, jd, sel);
 
-    this.pipeline.render();
+    if (this.compiling) {
+      const savedRT = this.renderer.getRenderTarget();
+      const savedMrt = this.renderer.getMRT();
+      this.renderer.setRenderTarget(null);
+      this.renderer.setMRT(null);
+      try {
+        this.pipeline.render();
+      } finally {
+        this.renderer.setRenderTarget(savedRT);
+        this.renderer.setMRT(savedMrt);
+      }
+    } else {
+      this.pipeline.render();
+    }
+    // Kick off non-blocking async pipeline warm-up once scenePass's renderTarget is initialized.
+    if (!this.warmedUp) this.warmupPipelines();
     this.frameMs = this.frameMs * 0.9 + (performance.now() - now) * 0.1;
     this.frames++;
   };
@@ -1964,6 +2058,9 @@ export class SceneController {
     this.controls?.dispose();
     this.labels.forEach((el) => el.remove());
     this.sys?.dispose();
+    this.ktx2?.dispose();
+    this.warmupRig?.traverse((o) => o instanceof THREE.Mesh && o.geometry.dispose());
+    this.warmupRig = null;
     this.renderer?.dispose();
     if (current === this) current = null;
   }

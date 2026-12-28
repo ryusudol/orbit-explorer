@@ -568,12 +568,15 @@ function loadAsset(cfg: Asset): Promise<THREE.Group> {
   gltf ??= new GLTFLoader().setDRACOLoader(new DRACOLoader().setDecoderPath('/draco/'));
   p = gltf.loadAsync(cfg.url).then(({ scene }) => {
     if (cfg.drop) scene.getObjectsByProperty('isMesh', true).filter((o) => cfg.drop!.test(o.name)).forEach((o) => o.removeFromParent());
+    const converted = new Map<THREE.Material, THREE.MeshStandardNodeMaterial>();
     scene.traverse((o) => {
       if (!(o instanceof THREE.Mesh)) return;
       const convert = (m: THREE.Material) => {
+        let nm = converted.get(m);
+        if (nm) return nm;
         const s = m as THREE.MeshStandardMaterial;
         const style = cfg.restyle?.find(([re]) => re.test(s.name))?.[1];
-        return nodeMaterial({
+        nm = nodeMaterial({
           name: s.name,
           side: s.side,
           ...(style ?? {
@@ -582,6 +585,8 @@ function loadAsset(cfg: Asset): Promise<THREE.Group> {
             transparent: s.transparent, opacity: s.opacity, alphaTest: s.alphaTest,
           }),
         });
+        converted.set(m, nm);
+        return nm;
       };
       o.material = Array.isArray(o.material) ? o.material.map(convert) : convert(o.material);
     });
@@ -631,22 +636,68 @@ export function orbitFrame(pos: THREE.Vector3, vel: THREE.Vector3, out: THREE.Qu
   return out.setFromRotationMatrix(_m.makeBasis(_x, _y, _z));
 }
 
+/**
+ * Persistent scene-root light rig for spacecraft models.
+ * Kept permanently visible directly on the root scene so toggling a spacecraft
+ * (or leaving Earth) never changes Three.js's active LightsNode cache key and
+ * never invalidates / recompiles every render pipeline in the scene.
+ */
+export class SpacecraftLights {
+  readonly group = new THREE.Group();
+  readonly sun = new THREE.DirectionalLight('#fff6ec', 3);
+  readonly earthshine = new THREE.DirectionalLight('#9dbbf0', 0.6);
+  readonly ambient = new THREE.AmbientLight('#c8d4ff', 0.18);
+  private target = new THREE.Object3D();
+
+  constructor() {
+    this.group.name = 'spacecraft-lights';
+    this.sun.target = this.target;
+    this.earthshine.target = this.target;
+    this.sun.position.set(1, 0, 0);
+    this.earthshine.position.set(0, 0, -1);
+    this.group.add(this.target, this.sun, this.earthshine, this.ambient);
+  }
+}
+
+/**
+ * Lightweight off-scene meshes representing every spacecraft PBR pipeline variant
+ * (untextured FrontSide, textured FrontSide, untextured DoubleSide, non-indexed fragment)
+ * for async pre-compilation at startup.
+ */
+export function spacecraftWarmupGroup(): THREE.Group {
+  const g = new THREE.Group();
+  g.name = 'spacecraft-warmup';
+  const m = M();
+  const boxG = new THREE.BoxGeometry(1, 1, 1);
+  const fragG = new THREE.IcosahedronGeometry(1, 0).deleteAttribute('uv');
+  fragG.computeVertexNormals();
+  const shade = { rim: 0 };
+  for (const mesh of [
+    new THREE.Mesh(boxG, m.dark),
+    new THREE.Mesh(boxG, m.cells),
+    new THREE.Mesh(boxG, m.whiteShell),
+    new THREE.Mesh(fragG, m.gold),
+  ]) {
+    mesh.userData.shade = shade;
+    g.add(mesh);
+  }
+  return g;
+}
+
 export class Spacecraft {
-  /** sits at the object, unrotated; hosts the lights */
+  /** sits at the object, unrotated */
   readonly object = new THREE.Group();
   private body = new THREE.Group();
   private model: Model | null = null;
   private forIndex = -1;
-  private sun = new THREE.DirectionalLight('#fff6ec', 3);
-  private earthshine = new THREE.DirectionalLight('#9dbbf0', 0.6);
   private shade = { rim: 0 };
-  private ambient = new THREE.AmbientLight('#c8d4ff', 0.18); // keeps a model in Earth's shadow readable
 
-  constructor() {
+  constructor(
+    private lights: SpacecraftLights,
+    private prepare?: (root: THREE.Object3D) => Promise<void>,
+  ) {
     this.body.scale.setScalar(0.001); // m -> km
-    this.sun.target = this.object;
-    this.earthshine.target = this.object;
-    this.object.add(this.body, this.sun, this.earthshine, this.ambient);
+    this.object.add(this.body);
     this.object.visible = false;
     this.object.frustumCulled = false;
   }
@@ -667,9 +718,13 @@ export class Spacecraft {
     const asset = ASSETS[kind];
     if (asset)
       loadAsset(asset).then(
-        (template) => {
+        async (template) => {
           if (this.forIndex !== index) return;
           const root = template.clone();
+          root.traverse((o) => (o.userData.shade = this.shade));
+          // pre-compile any unique GLB shaders/textures asynchronously before swapping in
+          if (this.prepare) await this.prepare(root);
+          if (this.forIndex !== index) return;
           const trackers = root.getObjectsByProperty('name', 'tracker');
           this.show({ root, radius: radiusOf(root), trackers, tumble: null, shared: true });
         },
@@ -712,13 +767,13 @@ export class Spacecraft {
     const theta = Math.atan2(_s.x, _s.z);
     for (const t of m.trackers) t.rotation.y = theta;
 
-    this.sun.position.copy(sunDir);
-    this.sun.intensity = 3 * sunlit;
+    this.lights.sun.position.copy(sunDir);
+    this.lights.sun.intensity = 3 * sunlit;
     // in Earth's shadow over the night side a dark hull would vanish entirely
     this.shade.rim = 1 - sunlit;
     // light off the Earth below: strong over the day side, nothing over the night side
     const up = _z.copy(fromCenter).normalize();
-    this.earthshine.position.copy(up).negate();
-    this.earthshine.intensity = 0.05 + 0.7 * Math.max(0, up.dot(sunDir));
+    this.lights.earthshine.position.copy(up).negate();
+    this.lights.earthshine.intensity = 0.05 + 0.7 * Math.max(0, up.dot(sunDir));
   }
 }

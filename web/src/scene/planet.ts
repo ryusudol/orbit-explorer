@@ -76,6 +76,9 @@ export class Planet {
   private patches: Patch[] = [];
   private tiled = new Set<Patch>();
   private reliefTiled = new Set<Patch>();
+  private readonly minnaertU = uniform(0.5);
+  private readonly reliefU = uniform(1.0);
+  private readonly gainU = uniform(1.0);
 
   constructor(
     readonly name: string,
@@ -83,6 +86,10 @@ export class Planet {
     color: THREE.Texture,
   ) {
     this.group.name = name;
+    // Uniform look parameters let Moon, Mars, Mercury and Venus share one compiled shader pipeline.
+    this.minnaertU.value = look.minnaert;
+    this.reliefU.value = look.relief;
+    this.gainU.value = look.gain;
     const flat = new THREE.DataTexture(new Uint8Array([128, 128, 128, 128]), 1, 1);
     flat.needsUpdate = true;
     const dLon = 360 / GRID.cols, dLat = 180 / GRID.rows;
@@ -99,7 +106,8 @@ export class Planet {
   }
 
   private material(p: Patch) {
-    const { minnaert: k, relief } = this.look;
+    const k = this.minnaertU;
+    const relief = this.reliefU;
     const up = normalize(positionLocal);
     // local east and north on the sphere (east is undefined at the poles; any tangent will do there)
     const east = normalize(cross(vec3(0, 0, 1), up).add(vec3(1e-5, 0, 0)));
@@ -114,11 +122,11 @@ export class Planet {
     const mu = max(dot(n, view), 0.05);
     // the geometric terminator: relief can't light ground the Sun is below
     const lit = smoothstep(-0.02, 0.02, dot(up, this.sun));
-    const brdf = pow(mu0, float(k)).mul(pow(mu, float(k - 1))).mul(lit);
+    const brdf = pow(mu0, k).mul(pow(mu, k.sub(1))).mul(lit);
     const albedo = p.color.rgb;
     const mat = new THREE.MeshBasicNodeMaterial();
     mat.contextNode = highp(); // model-view in float64: the camera can be 10¹⁰ km from the origin
-    mat.colorNode = albedo.mul(brdf.mul(this.look.gain).add(this.fill));
+    mat.colorNode = albedo.mul(brdf.mul(this.gainU).add(this.fill));
     // bloom is tuned for points of light; a sunlit disc would wear a halo
     mat.mrtNode = mrt({ bloom: float(0.15) });
     return mat;
@@ -130,7 +138,9 @@ export class Planet {
     mat.contextNode = highp(); // model-view in float64: the camera can be 10¹⁰ km from the origin
     const limb = smoothstep(0.0, 0.35, normalView.z.negate());
     const lit = smoothstep(-0.25, 0.35, dot(normalize(positionLocal), this.sun));
-    mat.colorNode = vec3(...h.color).mul(pow(limb, float(2.2))).mul(lit).mul(h.strength);
+    const hazeColor = uniform(new THREE.Vector3(...h.color));
+    const hazeStrength = uniform(h.strength);
+    mat.colorNode = hazeColor.mul(pow(limb, float(2.2))).mul(lit).mul(hazeStrength);
     const g = new THREE.SphereGeometry(this.look.radiusKm + h.heightKm, 96, 48);
     g.rotateX(Math.PI / 2);
     const mesh = new THREE.Mesh(g, mat);
@@ -183,60 +193,108 @@ export class Planet {
  * with raised rims (Phobos gets Stickney, 9 km across), lit by the real Sun at
  * their true dark albedo (~0.07; lifted a little for the screen).
  */
+export interface SmallMoonBuffers {
+  positions: Float32Array;
+  normals: Float32Array;
+  indices: Uint32Array;
+}
+
+/** Shared material recipe so every SmallMoon compiles to one single GPU pipeline. */
+function makeSmallMoonMaterial(
+  sun: SmallMoon['sun'],
+  radiusKm: number,
+  seed: number,
+  tint: [number, number, number],
+) {
+  const mat = new THREE.MeshBasicNodeMaterial();
+  mat.contextNode = highp(); // model-view in float64: the camera can be 10¹⁰ km from the origin
+  const rU = uniform(radiusKm);
+  const seedU = uniform(seed);
+  const tintU = uniform(new THREE.Vector3(...tint));
+  const p = positionLocal.div(rU).add(seedU);
+  const mottle = mx_noise_float(p.mul(4.3)).mul(0.5).add(mx_noise_float(p.mul(13.1)).mul(0.25));
+  const n = normalize(normalLocal);
+  const ndl = max(dot(n, sun), 0);
+  const albedo = mix(vec3(0.15, 0.135, 0.12), vec3(0.21, 0.19, 0.165), mottle.mul(0.5).add(0.5)).mul(tintU);
+  mat.colorNode = albedo.mul(pow(ndl, float(0.85)).mul(0.8).add(0.004));
+  mat.mrtNode = mrt({ bloom: float(0.15) });
+  return mat;
+}
+
 export class SmallMoon {
   readonly object: THREE.Mesh;
   readonly sun = uniform(new THREE.Vector3(1, 0, 0));
   readonly radiusKm: number;
 
-  constructor(name: string, radii: [number, number, number], seed: number, bigCrater?: { lat: number; lon: number; radiusKm: number }, tint: [number, number, number] = [1, 1, 1]) {
+  constructor(
+    name: string,
+    radii: [number, number, number],
+    seed: number,
+    bigCrater?: { lat: number; lon: number; radiusKm: number },
+    tint: [number, number, number] = [1, 1, 1],
+    prebuilt?: SmallMoonBuffers,
+  ) {
     this.radiusKm = Math.max(...radii);
-    const g = mergeVertices(new THREE.IcosahedronGeometry(1, 64).deleteAttribute('normal').deleteAttribute('uv'));
-    // deterministic craters: power-law sizes, many small, few large
-    let state = Math.floor(seed * 1e6) || 1;
-    const rand = () => ((state = (state * 16807) % 2147483647) - 1) / 2147483646;
-    const craters: { c: THREE.Vector3; r: number; depth: number }[] = [];
-    const mean = (radii[0] + radii[1] + radii[2]) / 3;
-    for (let i = 0; i < 340; i++) {
-      const z = rand() * 2 - 1, t = rand() * Math.PI * 2, q = Math.sqrt(1 - z * z);
-      const r = 0.045 + 0.3 * Math.pow(rand(), 5); // angular radius, rad
-      craters.push({ c: new THREE.Vector3(q * Math.cos(t), q * Math.sin(t), z), r, depth: r * 0.16 });
-    }
-    if (bigCrater) {
-      const la = bigCrater.lat * DEG, lo = bigCrater.lon * DEG;
-      const r = bigCrater.radiusKm / mean;
-      craters.push({ c: new THREE.Vector3(Math.cos(la) * Math.cos(lo), Math.cos(la) * Math.sin(lo), Math.sin(la)), r, depth: r * 0.28 });
-    }
-    // the potato: broad lumps, then smaller ones, each weaker
-    const lumps = Array.from({ length: 10 }, (_, i) => {
-      const f = i < 4 ? 2.2 : i < 7 ? 4.5 : 9;
-      return { k: new THREE.Vector3(rand() - 0.5, rand() - 0.5, rand() - 0.5).normalize().multiplyScalar(f), ph: rand() * 6.28, a: (0.11 / f) * (0.6 + 0.8 * rand()) };
-    });
-    const pos = g.attributes.position as THREE.BufferAttribute;
-    const d = new THREE.Vector3();
-    for (let i = 0; i < pos.count; i++) {
-      d.fromBufferAttribute(pos, i).normalize();
-      let h = 0;
-      for (const l of lumps) h += l.a * Math.sin(d.dot(l.k) + l.ph);
-      for (const cr of craters) {
-        const x = Math.acos(Math.min(1, d.dot(cr.c))) / cr.r;
-        if (x > 1.8) continue;
-        // a bowl meeting its raised rim with no crease: (1 − x²)² inside, a Gaussian rim at x = 1
-        if (x < 1) h -= cr.depth * (1 - x * x) ** 2;
-        h += cr.depth * 0.28 * Math.exp(-(((x - 1) / 0.28) ** 2));
+    let g: THREE.BufferGeometry;
+    if (prebuilt) {
+      g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(prebuilt.positions, 3));
+      g.setAttribute('normal', new THREE.BufferAttribute(prebuilt.normals, 3));
+      g.setIndex(new THREE.BufferAttribute(prebuilt.indices, 1));
+      g.computeBoundingSphere();
+    } else {
+      g = mergeVertices(new THREE.IcosahedronGeometry(1, 64).deleteAttribute('normal').deleteAttribute('uv'));
+      // deterministic craters: power-law sizes, many small, few large
+      let state = Math.floor(seed * 1e6) || 1;
+      const rand = () => ((state = (state * 16807) % 2147483647) - 1) / 2147483646;
+      const craters: { c: THREE.Vector3; invR: number; depth: number; cosLim: number }[] = [];
+      const mean = (radii[0] + radii[1] + radii[2]) / 3;
+      for (let i = 0; i < 340; i++) {
+        const z = rand() * 2 - 1, t = rand() * Math.PI * 2, q = Math.sqrt(1 - z * z);
+        const r = 0.045 + 0.3 * Math.pow(rand(), 5); // angular radius, rad
+        craters.push({ c: new THREE.Vector3(q * Math.cos(t), q * Math.sin(t), z), invR: 1 / r, depth: r * 0.16, cosLim: Math.cos(Math.min(Math.PI, 1.8 * r)) });
       }
-      pos.setXYZ(i, d.x * radii[0] * (1 + h), d.y * radii[1] * (1 + h), d.z * radii[2] * (1 + h));
+      if (bigCrater) {
+        const la = bigCrater.lat * DEG, lo = bigCrater.lon * DEG;
+        const r = bigCrater.radiusKm / mean;
+        craters.push({ c: new THREE.Vector3(Math.cos(la) * Math.cos(lo), Math.cos(la) * Math.sin(lo), Math.sin(la)), invR: 1 / r, depth: r * 0.28, cosLim: Math.cos(Math.min(Math.PI, 1.8 * r)) });
+      }
+      // the potato: broad lumps, then smaller ones, each weaker
+      const lumps = Array.from({ length: 10 }, (_, i) => {
+        const f = i < 4 ? 2.2 : i < 7 ? 4.5 : 9;
+        return { k: new THREE.Vector3(rand() - 0.5, rand() - 0.5, rand() - 0.5).normalize().multiplyScalar(f), ph: rand() * 6.28, a: (0.11 / f) * (0.6 + 0.8 * rand()) };
+      });
+      const pos = g.attributes.position as THREE.BufferAttribute;
+      const d = new THREE.Vector3();
+      for (let i = 0; i < pos.count; i++) {
+        d.fromBufferAttribute(pos, i).normalize();
+        let h = 0;
+        for (const l of lumps) h += l.a * Math.sin(d.dot(l.k) + l.ph);
+        for (const cr of craters) {
+          const dp = d.dot(cr.c);
+          if (dp < cr.cosLim) continue;
+          const x = Math.acos(Math.min(1, dp)) * cr.invR;
+          if (x > 1.8) continue;
+          // a bowl meeting its raised rim with no crease: (1 − x²)² inside, a Gaussian rim at x = 1
+          if (x < 1) h -= cr.depth * (1 - x * x) ** 2;
+          h += cr.depth * 0.28 * Math.exp(-(((x - 1) / 0.28) ** 2));
+        }
+        pos.setXYZ(i, d.x * radii[0] * (1 + h), d.y * radii[1] * (1 + h), d.z * radii[2] * (1 + h));
+      }
+      g.computeVertexNormals();
     }
-    g.computeVertexNormals();
-    const mat = new THREE.MeshBasicNodeMaterial();
-    mat.contextNode = highp(); // model-view in float64: the camera can be 10¹⁰ km from the origin
-    const p = positionLocal.div(this.radiusKm).add(seed);
-    const mottle = mx_noise_float(p.mul(4.3)).mul(0.5).add(mx_noise_float(p.mul(13.1)).mul(0.25));
-    const n = normalize(normalLocal);
-    const ndl = max(dot(n, this.sun), 0);
-    const albedo = mix(vec3(0.15, 0.135, 0.12), vec3(0.21, 0.19, 0.165), mottle.mul(0.5).add(0.5)).mul(vec3(...tint));
-    mat.colorNode = albedo.mul(pow(ndl, float(0.85)).mul(0.8).add(0.004));
-    mat.mrtNode = mrt({ bloom: float(0.15) });
+    const mat = makeSmallMoonMaterial(this.sun, this.radiusKm, seed, tint);
     this.object = new THREE.Mesh(g, mat);
     this.object.name = name;
+  }
+
+  /** Lightweight indexed (uint32) position+normal mesh matching SmallMoon's pipeline for async pre-compilation. */
+  static createWarmupMesh(): THREE.Mesh {
+    const g = mergeVertices(new THREE.IcosahedronGeometry(1, 0).deleteAttribute('normal').deleteAttribute('uv'));
+    g.computeVertexNormals();
+    if (g.index) g.setIndex(new THREE.BufferAttribute(Uint32Array.from(g.index.array), 1));
+    const mesh = new THREE.Mesh(g, makeSmallMoonMaterial(uniform(new THREE.Vector3(1, 0, 0)), 1, 1, [1, 1, 1]));
+    mesh.name = 'small-moon-warmup';
+    return mesh;
   }
 }

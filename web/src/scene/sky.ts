@@ -140,8 +140,9 @@ export class Sky {
   readonly objects: THREE.Object3D[];
 
   constructor() {
-    // placeholder until the survey image streams in
+    // placeholder until the survey image streams in (sRGB matches real maps so the shader doesn't recompile)
     const blank = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+    blank.colorSpace = THREE.SRGBColorSpace;
     blank.needsUpdate = true;
     for (const [c, r] of ALL_TILES) {
       const puv = new PatchUv(c, r);
@@ -269,6 +270,11 @@ export class Sky {
   /** The survey map is J2000; turn it to the scene's equator of date (precession, ~0.36° in 2026). */
   setFrame(toDate: THREE.Matrix4) {
     this.milkyWay.quaternion.setFromRotationMatrix(toDate);
+  }
+
+  /** One representative patch for async pipeline pre-compilation (all 16 share one shader). */
+  warmupTargets(): THREE.Object3D[] {
+    return this.milkyWay.children.length ? [this.milkyWay.children[0]] : [];
   }
 
   /**
